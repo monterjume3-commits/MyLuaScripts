@@ -119,6 +119,7 @@ local Hub = {
 		MinCond = 60, MinValue = 0, MinProfit = 0,
 		AutoHandBack = true, AutoPost = false, AntiAfk = true, RequireLook = true,
 		ReturnAllFirst = true, SendFallback = true,
+		TrayESP = true, TrayText = true,
 	},
 	LookedAt = {}, LastAct = {}, Fail = {}, Done = {}, Logs = {}, Conns = {}, TierOn = {},
 	Checked = {}, Decided = {}, HadReturn = false, SendWarned = false,
@@ -126,11 +127,30 @@ local Hub = {
 }
 for _, t in ipairs(TIER_LIST) do Hub.TierOn[t.tier] = true end
 getgenv().TwoK = Hub
+-- v39+ESP: คำตัดสินจากเซิร์ฟเวอร์ (item.Result) ชนะเสมอ
+Hub.FINAL_OK  = { genuine = true, bought = true, machine = true, certified = true }
+Hub.FINAL_BAD = { fake = true, wrong = true }
+-- v39+ESP: Variant เป็น alias สุ่ม ไม่ใช่ชื่อ mesh → เทียบด้วย MeshId จาก ReplicatedStorage.AmuletMeshes
+Hub.MeshIds = nil
+function Hub.MeshIdOf(name)
+	if Hub.MeshIds == nil then
+		local ids = {}
+		local folder = RS:FindFirstChild("AmuletMeshes")
+		if folder then
+			for _, ch in ipairs(folder:GetChildren()) do
+				if ch:IsA("MeshPart") then ids[ch.Name] = tostring(ch.MeshId) end
+			end
+		end
+		Hub.MeshIds = ids
+	end
+	return name ~= nil and Hub.MeshIds[tostring(name)] or nil
+end
 
 local gui
 function Hub.Stop()
 	Hub.Running = false
 	for _, c in ipairs(Hub.Conns) do pcall(function() c:Disconnect() end) end
+	for m, rec in pairs(Hub.Dots or {}) do pcall(function() rec.bb:Destroy() end); Hub.Dots[m] = nil end
 	pcall(function() if gui then gui:Destroy() end end)
 	if getgenv().TwoK == Hub then getgenv().TwoK = nil end
 end
@@ -186,16 +206,20 @@ local function analyze(it, i)
 	local mesh   = md and md.Mesh
 	local checks = (md and type(md.Checks) == "table") and md.Checks or {}
 	local var    = feats.Variant
-	-- v39: ตัดสินตามสูตรเกม (AmuletLab / Lab.Generate)
-	--  1) Features.Proc ~= nil                               -> เก๊ (เมื่อ PROC_MEANS_FAKE)
-	--  2) Mesh มีค่า และ Variant ไม่ตรง (รวมกรณี nil)          -> เก๊
-	--  3) Features[c.Key] มีค่า และ ~= c.Genuine (ข้าม c.FakeDisabled) -> เก๊
-	--  4) ไม่เข้าเงื่อนไขใดเลย                                -> แท้
-	if not md then
+	local srv    = it.Result or sp.Result
+	-- v39+ESP: ลำดับตัดสิน
+	--  1) Result จากเซิร์ฟเวอร์ (genuine/bought/machine/certified = แท้, fake/wrong = เก๊) ชนะเสมอ
+	--  2) สูตรเกม: Proc (เมื่อ PROC_MEANS_FAKE) หรือจุดตรวจ Features[c.Key] ~= c.Genuine (ข้าม FakeDisabled) = เก๊
+	--  3) เทียบ MeshId ของ Variant กับ Mesh ของพิมพ์ (Variant เป็น alias สุ่ม ห้ามเทียบชื่อตรง ๆ)
+	--  4) ไม่มีข้อมูลพอ = ตรวจไม่ได้ (ไม่เดา)
+	if Hub.FINAL_BAD[srv] then
+		o.verdict = "fake"
+		o.why[#o.why + 1] = "เซิร์ฟเวอร์: " .. tostring(srv) .. ((it.Why or sp.Why) and (" · " .. tostring(it.Why or sp.Why)) or "")
+	elseif Hub.FINAL_OK[srv] then
+		o.verdict = "genuine"
+		o.why[#o.why + 1] = "เซิร์ฟเวอร์: " .. tostring(srv)
+	elseif not md then
 		o.why[#o.why + 1] = "ไม่รู้จักพิมพ์ " .. tostring(id)
-	elseif next(feats) == nil then
-		-- ของแท้มี Variant เสมอ → Features ว่างคือเกมยังไม่ส่งข้อมูลมา (เช่นยังไม่ส่อง) ไม่ใช่เก๊
-		o.why[#o.why + 1] = (#checks == 0) and "พิมพ์นี้ตรวจไม่ได้" or "ข้อมูลลายไม่พอ"
 	else
 		local bad = {}
 		if feats.Proc ~= nil then
@@ -204,9 +228,6 @@ local function analyze(it, i)
 			else
 				o.why[#o.why + 1] = "มี Proc=" .. tostring(feats.Proc) .. " (ไม่นับเป็นเก๊)"
 			end
-		end
-		if mesh ~= nil and (var == nil or tostring(var) ~= tostring(mesh)) then
-			bad[#bad + 1] = "ลายไม่ตรง (Variant=" .. tostring(var) .. " / Mesh=" .. tostring(mesh) .. ")"
 		end
 		for _, c in ipairs(checks) do
 			if type(c) == "table" and c.Key ~= nil and not c.FakeDisabled then
@@ -219,8 +240,24 @@ local function analyze(it, i)
 		if #bad > 0 then
 			o.verdict = "fake"
 			for _, w in ipairs(bad) do o.why[#o.why + 1] = w end
+		elseif var ~= nil and mesh ~= nil then
+			local gId, vId = Hub.MeshIdOf(mesh), Hub.MeshIdOf(var)
+			if gId and vId then
+				if gId == vId then
+					o.verdict = "genuine"
+					o.why[#o.why + 1] = "เมชตรง (" .. tostring(var) .. ")"
+				else
+					o.verdict = "fake"
+					o.why[#o.why + 1] = "เมชปลอม " .. tostring(var)
+				end
+			elseif tostring(var) == tostring(mesh) then
+				o.verdict = "genuine"
+				o.why[#o.why + 1] = "เมชตรง"
+			else
+				o.why[#o.why + 1] = "เทียบเมชไม่ได้ (Variant=" .. tostring(var) .. ")"
+			end
 		else
-			o.verdict = "genuine"
+			o.why[#o.why + 1] = (#checks == 0) and "พิมพ์นี้ตรวจไม่ได้" or "ข้อมูลลายไม่พอ"
 		end
 	end
 
@@ -324,6 +361,84 @@ local function trackVerdict(it, i, k)
 			a.why[1] and (" (" .. a.why[1] .. ")") or "", rawDump(it)))
 	end
 	return a
+end
+
+-- v39+ESP: จุดเขียว/แดง/เหลืองบนพระในถาดโต๊ะตรวจ (ใช้ analyze ตัวเดียวกับ Hub, เฉพาะร้านตัวเอง)
+Hub.Dots = {}
+Hub.TrayColor = { genuine = Color3.fromRGB(70,230,120), fake = Color3.fromRGB(255,65,65), unknown = Color3.fromRGB(250,200,70) }
+Hub.TrayLabel = { genuine = "แท้", fake = "เก๊", unknown = "?" }
+function Hub.TrayAttach(model, verdict)
+	local rec = Hub.Dots[model]
+	if rec and rec.bb.Parent then return rec end
+	local body = model:FindFirstChild("Body")
+	local host = (body and body:IsA("BasePart") and body) or model.PrimaryPart
+	if not host then
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("BasePart") then host = d break end
+		end
+	end
+	if not host then return nil end
+	local col = Hub.TrayColor[verdict] or Hub.TrayColor.unknown
+	local bb = new("BillboardGui", {
+		Name = "2K_TrayDot", AlwaysOnTop = true, LightInfluence = 0, MaxDistance = 90, ResetOnSpawn = false,
+		Size = UDim2.fromOffset(20, 20), StudsOffset = Vector3.new(0, host.Size.Y * 0.5 + 0.15, 0),
+	})
+	local dot = new("Frame", { Size = UDim2.fromScale(1, 1), BorderSizePixel = 0, BackgroundColor3 = col }, bb)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+	new("UIStroke", { Thickness = 2, Color = Color3.fromRGB(10, 12, 16), Transparency = 0.1 }, dot)
+	local txt = new("TextLabel", {
+		Size = UDim2.new(3, 0, 0, 14), Position = UDim2.new(-1, 0, 1, -2), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextStrokeTransparency = 0.3,
+		Text = Hub.TrayLabel[verdict] or "?", TextColor3 = col, Visible = Hub.Flags.TrayText,
+	}, bb)
+	bb.Parent = host
+	rec = { bb = bb, dot = dot, txt = txt }
+	Hub.Dots[model] = rec
+	return rec
+end
+function Hub.TrayScan()
+	local F = Hub.Flags
+	local live = {}
+	local S = Hub.State
+	local items = (type(S) == "table" and type(S.Customer) == "table" and type(S.Customer.Items) == "table") and S.Customer.Items or nil
+	local plots = workspace:FindFirstChild("Plots")
+	if plots then
+		for _, plot in ipairs(plots:GetChildren()) do
+			-- items ใน state เป็นของลูกค้าร้านเราเท่านั้น → วาดเฉพาะ plot ของตัวเอง
+			if tostring(plot:GetAttribute("Owner")) == tostring(LP.UserId) then
+				local scene = plot:FindFirstChild("ShopScene")
+				local cnt = scene and scene:FindFirstChild("Counter")
+				if cnt then
+					for _, m in ipairs(cnt:GetChildren()) do
+						local idx = tonumber(m.Name:match("^Tray(%d+)$"))
+						if idx then
+							local item = items and items[idx]
+							local verdict = item and analyze(item, idx).verdict or "unknown"
+							local body = m:FindFirstChild("Body")
+							local hidden = m:GetAttribute("TrayHidden")
+							if body then hidden = hidden or body:GetAttribute("TrayHidden") end
+							live[m] = true
+							local rec = Hub.TrayAttach(m, verdict)
+							if rec then
+								local col = Hub.TrayColor[verdict] or Hub.TrayColor.unknown
+								rec.bb.Enabled = F.TrayESP and not hidden and item ~= nil
+								rec.dot.BackgroundColor3 = col
+								rec.txt.Text = Hub.TrayLabel[verdict] or "?"
+								rec.txt.TextColor3 = col
+								rec.txt.Visible = F.TrayText
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	for m, rec in pairs(Hub.Dots) do
+		if not live[m] or not m.Parent then
+			pcall(function() rec.bb:Destroy() end)
+			Hub.Dots[m] = nil
+		end
+	end
 end
 
 if Push then
@@ -894,6 +1009,8 @@ mkToggle(fgrid, "ส่องก่อนซื้อ (3 วิ)",    "RequireLo
 mkToggle(fgrid, "กันหลุดอัตโนมัติ",       "AntiAfk",       7)
 mkToggle(fgrid, "คืนพระครบก่อนตัดสินใจ",  "ReturnAllFirst", 11)
 mkToggle(fgrid, "ซื้อไม่ได้ → ส่งเครื่อง", "SendFallback", 12)
+mkToggle(fgrid, "จุด ESP บนถาดตรวจ",        "TrayESP",       13)
+mkToggle(fgrid, "แสดงคำ แท้/เก๊ บนจุด",     "TrayText",      14)
 mkSlider(fgrid, "สภาพขั้นต่ำ", 0, 100, 1, 60, 8, function(v) return string.format("%d", v) end,
 	function(v) Hub.Flags.MinCond = v; lastSig = "!" end)
 mkSlider(fgrid, "มูลค่าขั้นต่ำ", 0, 300000, 1000, 0, 9, money,
@@ -1018,12 +1135,13 @@ refreshBtn.MouseButton1Click:Connect(manualRefresh)
 showTab(1)
 applyAlpha(0.25)
 
-log("Hub v39 พร้อม · " .. #TIER_LIST .. " ระดับ · Models " .. (function() local n=0 for _ in pairs(Models) do n=n+1 end return n end)())
+log("Hub v39+ESP พร้อม · " .. #TIER_LIST .. " ระดับ · Models " .. (function() local n=0 for _ in pairs(Models) do n=n+1 end return n end)())
 task.spawn(function()
 	while Hub.Running do
 		pcall(render)
+		pcall(Hub.TrayScan)
 		task.wait(0.3)
 	end
 end)
 render()
-print("v39 loaded")
+print("v39+ESP loaded")
